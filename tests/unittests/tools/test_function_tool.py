@@ -3950,3 +3950,312 @@ async def test_duplicate_function_call_ids_get_separate_request_input_answers():
   )
 
   assert executed_payments == [("alice", 10)]
+
+
+@pytest.mark.asyncio
+async def test_check_require_confirmation_binds_predicate_subset_and_varargs(
+    mock_tool_context,
+):
+  """Predicates declaring a parameter subset, no args, or *args bind cleanly."""
+
+  def transfer(amount: int, to_account: str) -> dict[str, Any]:
+    return {"amount": amount, "to_account": to_account}
+
+  subset_tool = FunctionTool(
+      transfer, require_confirmation=lambda amount: amount > 100
+  )
+  assert (
+      await subset_tool.check_require_confirmation(
+          {"amount": 50, "to_account": "bob"}, mock_tool_context
+      )
+      is False
+  )
+  assert (
+      await subset_tool.check_require_confirmation(
+          {"amount": 200, "to_account": "bob"}, mock_tool_context
+      )
+      is True
+  )
+
+  zero_arg_tool = FunctionTool(transfer, require_confirmation=lambda: True)
+  assert (
+      await zero_arg_tool.check_require_confirmation(
+          {"amount": 50, "to_account": "bob"}, mock_tool_context
+      )
+      is True
+  )
+
+  def run(args: list[str]) -> list[str]:
+    return args
+
+  def confirm_varargs(*args: Any) -> bool:
+    return not args
+
+  varargs_tool = FunctionTool(run, require_confirmation=confirm_varargs)
+  assert (
+      await varargs_tool.check_require_confirmation(
+          {"args": ["--dry-run"]}, mock_tool_context
+      )
+      is True
+  )
+
+  def stream(query: str, input_stream: Any) -> str:
+    del input_stream
+    return query
+
+  mock_tool_context.function_call_id = "call_stream"
+  active = MagicMock()
+  active.input_stream = object()
+  mock_tool_context._invocation_context._active_background_tools = {
+      "call_stream": active
+  }
+  stream_tool = FunctionTool(
+      stream, require_confirmation=lambda query: query == "prod"
+  )
+  assert (
+      await stream_tool.check_require_confirmation(
+          {"query": "prod"}, mock_tool_context
+      )
+      is True
+  )
+
+  # Reassigning the predicate invalidates the cached confirmation spec.
+  subset_tool._require_confirmation = lambda to_account: to_account == "bob"
+  assert (
+      await subset_tool.check_require_confirmation(
+          {"amount": 50, "to_account": "bob"}, mock_tool_context
+      )
+      is True
+  )
+
+  # Predicates without an introspectable signature fall back to tool args.
+  class _NoSignatureCallable:
+
+    @property
+    def __signature__(self):
+      raise ValueError("no signature")
+
+    def __call__(self, **kwargs: Any) -> bool:
+      return kwargs.get("amount", 0) > 100
+
+  no_sig_tool = FunctionTool(
+      transfer, require_confirmation=_NoSignatureCallable()
+  )
+  assert (
+      await no_sig_tool.check_require_confirmation(
+          {"amount": 200, "to_account": "bob"}, mock_tool_context
+      )
+      is True
+  )
+
+
+@pytest.mark.asyncio
+async def test_check_require_confirmation_binds_predicate_context_parameter(
+    mock_tool_context,
+):
+  """Confirmation predicates receive ToolContext per their own signature."""
+  mock_tool_context._invocation_context.session.state = {"trusted": False}
+
+  def delete_file(path: str) -> str:
+    return path
+
+  def confirm_named_ctx(path: str, tool_context: ToolContext) -> bool:
+    return path.startswith("/prod") and not tool_context.state.get("trusted")
+
+  tool_named = FunctionTool(delete_file, require_confirmation=confirm_named_ctx)
+  assert (
+      await tool_named.check_require_confirmation(
+          {"path": "/prod/a"}, mock_tool_context
+      )
+      is True
+  )
+
+  def confirm_typed_ctx(path: str, ctx: ToolContext) -> bool:
+    return path.startswith("/prod") and not ctx.state.get("trusted")
+
+  tool_typed = FunctionTool(delete_file, require_confirmation=confirm_typed_ctx)
+  assert (
+      await tool_typed.check_require_confirmation(
+          {"path": "/prod/a"}, mock_tool_context
+      )
+      is True
+  )
+
+  def delete_with_ctx(path: str, tool_context: ToolContext) -> str:
+    del tool_context
+    return path
+
+  tool_no_pred_ctx = FunctionTool(
+      delete_with_ctx,
+      require_confirmation=lambda path: path.startswith("/prod"),
+  )
+  assert (
+      await tool_no_pred_ctx.check_require_confirmation(
+          {"path": "/prod/a"}, mock_tool_context
+      )
+      is True
+  )
+
+  seen_kwargs: list[dict[str, Any]] = []
+
+  def confirm_renamed_ctx_kwargs(
+      path: str, ctx: ToolContext, **kwargs: Any
+  ) -> bool:
+    seen_kwargs.append(kwargs)
+    return ctx is mock_tool_context and path == "/prod/a"
+
+  tool_renamed_kwargs = FunctionTool(
+      delete_with_ctx, require_confirmation=confirm_renamed_ctx_kwargs
+  )
+  assert (
+      await tool_renamed_kwargs.check_require_confirmation(
+          {"path": "/prod/a"}, mock_tool_context
+      )
+      is True
+  )
+  assert seen_kwargs == [{}]
+
+  def transfer(amount: int, to_account: str) -> dict[str, Any]:
+    return {"amount": amount, "to_account": to_account}
+
+  async def confirm_async_pos_only(amount: int, ctx: ToolContext, /) -> bool:
+    return amount > 100 and ctx is mock_tool_context
+
+  tool_pos_only_ctx = FunctionTool(
+      transfer, require_confirmation=confirm_async_pos_only
+  )
+  assert (
+      await tool_pos_only_ctx.check_require_confirmation(
+          {"amount": 200, "to_account": "bob"}, mock_tool_context
+      )
+      is True
+  )
+
+
+@pytest.mark.asyncio
+async def test_check_require_confirmation_holds_when_required_arg_missing(
+    mock_tool_context,
+):
+  """Missing required predicate arguments fail closed instead of raising."""
+  from google.adk.tools._confirmation_utils import apply_confirmation_gate
+
+  def transfer(amount: int, to_account: str) -> dict[str, Any]:
+    return {"amount": amount, "to_account": to_account}
+
+  def needs_confirm(amount: int, to_account: str) -> bool:
+    del to_account
+    return amount > 100
+
+  tool = FunctionTool(transfer, require_confirmation=needs_confirm)
+  mock_tool_context.function_call_id = "call_missing"
+  assert (
+      await tool.check_require_confirmation(
+          {"to_account": "bob"}, mock_tool_context
+      )
+      is True
+  )
+  gated = await apply_confirmation_gate(
+      tool, {"to_account": "bob"}, mock_tool_context
+  )
+  assert gated == {
+      "error": "This tool call requires confirmation, please approve or reject."
+  }
+
+  def add(x: int, /, y: int) -> int:
+    return x + y
+
+  def require_if_large(x: int, /, y: int) -> bool:
+    return (x + y) > 10
+
+  pos_tool = FunctionTool(add, require_confirmation=require_if_large)
+  assert (
+      await pos_tool.check_require_confirmation({"y": 5}, mock_tool_context)
+      is True
+  )
+
+  partial_tool = FunctionTool(
+      functools.partial(transfer, to_account="fixed"),
+      require_confirmation=needs_confirm,
+  )
+  assert (
+      await partial_tool.check_require_confirmation(
+          {"amount": 5, "to_account": "override"}, mock_tool_context
+      )
+      is True
+  )
+
+
+@pytest.mark.asyncio
+async def test_check_require_confirmation_propagates_predicate_body_type_error(
+    mock_tool_context,
+):
+  """A TypeError raised inside the predicate body is not masked as bind error."""
+
+  def transfer(amount: Any) -> Any:
+    return amount
+
+  def bad_predicate(amount: Any) -> bool:
+    return amount + 1 > 10
+
+  tool = FunctionTool(transfer, require_confirmation=bad_predicate)
+  with pytest.raises(TypeError):
+    await tool.check_require_confirmation({"amount": "bad"}, mock_tool_context)
+
+
+@pytest.mark.asyncio
+async def test_runner_confirmation_predicate_subset_and_missing_arg():
+  """Runner holds missing-arg calls and evaluates subset predicates cleanly."""
+  from google.adk.agents.llm_agent import Agent
+  from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+  from google.adk.models.llm_response import LlmResponse
+  from google.genai import types
+
+  from .. import testing_utils
+
+  def transfer(amount: int, to_account: str) -> dict[str, Any]:
+    return {"amount": amount, "to_account": to_account}
+
+  tool = FunctionTool(
+      transfer, require_confirmation=lambda amount: amount > 100
+  )
+
+  missing_fc = types.Part.from_function_call(
+      name="transfer", args={"to_account": "bob"}
+  )
+  mock_model_missing = testing_utils.MockModel.create([
+      LlmResponse(content=types.Content(role="model", parts=[missing_fc])),
+  ])
+  runner_missing = testing_utils.InMemoryRunner(
+      Agent(name="root_agent", model=mock_model_missing, tools=[tool])
+  )
+  events_missing = await runner_missing.run_async("transfer without amount")
+  confirm_calls = [
+      fc
+      for e in events_missing
+      for fc in e.get_function_calls()
+      if fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+  ]
+  assert len(confirm_calls) == 1
+
+  small_fc = types.Part.from_function_call(
+      name="transfer", args={"amount": 50, "to_account": "bob"}
+  )
+  mock_model_small = testing_utils.MockModel.create([
+      LlmResponse(content=types.Content(role="model", parts=[small_fc])),
+      LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part.from_text(text="Transferred.")]
+          )
+      ),
+  ])
+  runner_small = testing_utils.InMemoryRunner(
+      Agent(name="root_agent", model=mock_model_small, tools=[tool])
+  )
+  await runner_small.run_async("transfer 50 to bob")
+  responses = [
+      p.function_response.response
+      for c in mock_model_small.requests[1].contents
+      for p in c.parts or []
+      if p.function_response
+  ]
+  assert responses == [{"amount": 50, "to_account": "bob"}]

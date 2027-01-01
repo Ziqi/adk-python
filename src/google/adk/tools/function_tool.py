@@ -24,6 +24,7 @@ from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Iterable
+from typing import NamedTuple
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -41,6 +42,7 @@ from ..utils._callable_utils import unwrap_signature_chain
 from ..utils._sync_runner import _use_sync_callable_context
 from ..utils._sync_runner import invoke_callable as _invoke_callable
 from ..utils._sync_runner import use_sync_callable_runner as _use_sync_callable_runner  # noqa: F401
+from ..utils.context_utils import find_context_parameter
 from ..utils.variant_utils import GoogleLLMVariant
 from ._automatic_function_calling_util import build_function_declaration
 from .base_tool import BaseTool
@@ -173,6 +175,17 @@ def _make_keyword_compatible(target: Callable[..., Any]) -> Callable[..., Any]:
   return sync_wrapper
 
 
+class _ConfirmationSpec(NamedTuple):
+  """Cached signature and binding metadata for a confirmation predicate."""
+
+  compatible: Callable[..., Any]
+  unwrapped: Callable[..., Any]
+  valid_params: frozenset[str] | None
+  required_params: frozenset[str]
+  has_kwargs: bool
+  context_param: str
+
+
 class FunctionTool(BaseTool):
   """A tool that wraps a user-defined Python function.
 
@@ -221,6 +234,9 @@ class FunctionTool(BaseTool):
     ] = {}
     self._compatible_func_cache: (
         tuple[Callable[..., Any], Callable[..., Any]] | None
+    ) = None
+    self._confirmation_spec_cache: (
+        tuple[Callable[..., Any], _ConfirmationSpec] | None
     ) = None
 
   def _get_compatible_func(self) -> Callable[..., Any]:
@@ -427,6 +443,66 @@ class FunctionTool(BaseTool):
         args_to_call["input_stream"] = active.input_stream
     return {k: v for k, v in args_to_call.items() if k in valid_params}
 
+  def _get_confirmation_spec(
+      self, predicate: Callable[..., Any]
+  ) -> _ConfirmationSpec:
+    """Returns cached signature and binding metadata for `predicate`."""
+    cached: tuple[Callable[..., Any], _ConfirmationSpec] | None = getattr(
+        self, "_confirmation_spec_cache", None
+    )
+    if cached is not None and cached[0] is predicate:
+      return cached[1]
+    unwrapped = unwrap_callable(predicate)
+    try:
+      params = inspect.signature(predicate).parameters
+    except (ValueError, TypeError):
+      spec = _ConfirmationSpec(
+          predicate, unwrapped, None, frozenset(), True, "tool_context"
+      )
+    else:
+      valid: set[str] = set()
+      required: set[str] = set()
+      has_kwargs = False
+      for name, p in params.items():
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+          has_kwargs = True
+        elif p.kind != inspect.Parameter.VAR_POSITIONAL:
+          valid.add(name)
+          if p.default is inspect.Parameter.empty:
+            required.add(name)
+      spec = _ConfirmationSpec(
+          _make_keyword_compatible(predicate),
+          unwrapped,
+          frozenset(valid),
+          frozenset(required),
+          has_kwargs,
+          find_context_parameter(predicate) or "tool_context",
+      )
+    self._confirmation_spec_cache = (predicate, spec)
+    return spec
+
+  def _prepare_confirmation_args(
+      self,
+      predicate: Callable[..., Any],
+      args_to_call: dict[str, Any],
+      tool_context: ToolContext,
+  ) -> dict[str, Any] | None:
+    """Binds confirmation arguments against `predicate`'s signature."""
+    spec = self._get_confirmation_spec(predicate)
+    if spec.valid_params is None:
+      return args_to_call
+    bound = dict(args_to_call)
+    if spec.context_param in spec.valid_params:
+      if (
+          spec.context_param != self._context_param_name
+          and bound.get(self._context_param_name) is tool_context
+      ):
+        bound.pop(self._context_param_name)
+      bound[spec.context_param] = tool_context
+    if not spec.has_kwargs:
+      bound = {k: v for k, v in bound.items() if k in spec.valid_params}
+    return bound if spec.required_params.issubset(bound) else None
+
   @override
   async def check_require_confirmation(
       self,
@@ -445,11 +521,16 @@ class FunctionTool(BaseTool):
       args_to_call = self._prepare_invocation_args(
           preprocessed_args, tool_context
       )
+      confirmation_args = self._prepare_confirmation_args(
+          self._require_confirmation, args_to_call, tool_context
+      )
+      if confirmation_args is None:
+        return True
       with _use_sync_callable_context(tool_context):
         return cast(
             bool,
             await self._invoke_callable(
-                self._require_confirmation, args_to_call
+                self._require_confirmation, confirmation_args
             ),
         )
     return bool(self._require_confirmation)
@@ -649,15 +730,19 @@ You could retry calling this tool, but it is IMPORTANT for you to provide all th
       self, target: Callable[..., Any], args_to_call: dict[str, Any]
   ) -> Any:
     """Invokes a callable, handling both sync and async cases."""
-    unwrapped = (
-        self._spec.unwrapped_func
-        if target is self.func
-        else unwrap_callable(target)
-    )
     if target is self.func:
+      unwrapped = self._spec.unwrapped_func
       target = self._get_compatible_func()
     else:
-      target = _make_keyword_compatible(target)
+      cached: tuple[Callable[..., Any], _ConfirmationSpec] | None = getattr(
+          self, "_confirmation_spec_cache", None
+      )
+      if cached is not None and cached[0] is target:
+        unwrapped = cached[1].unwrapped
+        target = cached[1].compatible
+      else:
+        unwrapped = unwrap_callable(target)
+        target = _make_keyword_compatible(target)
     return await _invoke_callable(target, args_to_call, unwrapped=unwrapped)
 
   def _get_mandatory_args(
